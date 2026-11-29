@@ -33,7 +33,7 @@ python attack_sim.py --host 10.0.0.5              # whole chain into 10.0.0.5:51
 python attack_sim.py --host 10.0.0.5 --speed 8    # same chain, 8x faster
 python attack_sim.py --stage 1                    # just the perimeter scan
 python attack_sim.py --stage 9 --speed 5          # the second, independent incident
-python attack_sim.py --dry-run                    # print every line, send nothing
+python attack_sim.py --dry-run                    # events on stdout, send nothing
 ```
 
 | flag | meaning |
@@ -42,10 +42,13 @@ python attack_sim.py --dry-run                    # print every line, send nothi
 | `--port` | UDP port (default `514`) |
 | `--stage N` | run one stage only (see table); omit for the full chain |
 | `--speed X` | divide every inter-event pause by X |
-| `--dry-run` | print lines to stdout, send nothing |
+| `--dry-run` | write events to stdout, send nothing. Progress and the summary go to stderr |
 
 Every run ends with a per-log-source line count on stderr; compare it against
-QRadar's `eventcount` for each source.
+QRadar's `eventcount` for each source. The count is the number of events
+actually sent (or written, in `--dry-run`), including only the C2 heartbeats
+that fall inside the chain. Ctrl+C stops the run, prints that count, and exits
+130.
 
 ## The scenario
 
@@ -55,7 +58,7 @@ defaults actually do.
 
 | stage | what happens | raises an offense on CE? |
 |---|---|---|
-| 1 recon | external nmap of the perimeter; the edge ASA denies ~480 connections | ✅ Excessive Firewall Denies / Host Port Scan |
+| 1 recon | external nmap of the perimeter; the edge ASA denies 472 connections | ✅ Excessive Firewall Denies / Host Port Scan |
 | 2 initial access | `j.chen` opens an invoice `.docm` on WS-FIN-07; macro spawns encoded PowerShell | context only |
 | 3 C2 beacon | WS-FIN-07 heartbeats to `185.220.101.4:443` every 60s (runs under later stages) | context only |
 | 4 credentials | LSASS dump on the workstation, then a password spray against DC01 | ✅ Multiple Login Failures |

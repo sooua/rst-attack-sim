@@ -5,6 +5,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The stderr line count matches the events a run actually emits. The C2 beacon
+  is scheduled on the scenario clock instead of a side thread, so a full chain
+  and `--dry-run` send the same heartbeats, and the summary cannot race ahead
+  of the last packet.
+- `--dry-run` stdout is only syslog. Stage progress goes to stderr, so a
+  preview can be compared line-for-line with a live send and is safe to replay.
+- A closed stdout (for example `... | head`) stops the run without a traceback.
+- Timestamps use fixed English month and weekday names, so a non-English
+  `LC_TIME` cannot produce lines the QRadar DSMs will not parse.
+- An empty `--host` is rejected. It used to send the run to the local machine.
+  An unresolvable host fails before any event is sent, with a one-line error.
+
+### Changed
+
+- Stage banners are one line on stderr (`stage 4: credentials`) and show the
+  scenario clock. `--help` lists the stages.
+
 ## [0.1.1] - 2026-11-06
 
 ### Added
