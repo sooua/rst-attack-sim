@@ -19,10 +19,14 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Unit tests
+        run: python -m unittest -v
       - name: Full chain (dry run)
         run: |
-          lines=$(python attack_sim.py --dry-run | wc -l)
+          python attack_sim.py --dry-run > /tmp/events 2> /tmp/summary
+          lines=$(wc -l < /tmp/events)
           echo "emitted $lines lines"
           test "$lines" -gt 1000
+          grep -q "lines: ${lines} total" /tmp/summary
       - name: Each stage (dry run)
         run: for s in 1 2 3 4 5 6 7 8 9; do python attack_sim.py --dry-run --stage "$s" > /dev/null; done

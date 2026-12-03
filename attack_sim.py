@@ -2,7 +2,7 @@
 
     python attack_sim.py --host 10.0.0.5                 # whole chain, ~22 min
     python attack_sim.py --stage 4 --speed 4             # one stage, 4x faster
-    python attack_sim.py --dry-run                        # print, send nothing
+    python attack_sim.py --dry-run                        # events on stdout, send nothing
 
 Every line uses a QRadar-native DSM format verified to parse on 7.6 CE (2026-09-19):
 
@@ -39,11 +39,13 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import ipaddress
 import itertools
+import os
 import random
+import re
 import socket
 import sys
-import threading
 import time
 
 ATTACKER = "45.142.212.100"
@@ -52,48 +54,115 @@ DC01, FILE01, WS, SRV = "10.10.1.10", "10.10.1.20", "10.10.20.57", "10.10.2.15"
 FW_PUBLIC = "203.0.113.5"
 
 ARGS: argparse.Namespace
-_sock: socket.socket | None = None  # created on first real send (never in --dry-run)
-_counter = itertools.count(10001)  # next() is atomic under the GIL; shared by beacon + main thread
-_lock = threading.Lock()  # guards _sock creation and the line counters (beacon + main thread)
+_sock: socket.socket | None = None  # real sends only; never opened for --dry-run
+_dest: tuple | None = None
+_counter = itertools.count(10001)
 _lines_total = 0
 _lines_by_host: dict[str, int] = {}
+_scenario_ms = 0  # scenario clock; advances in dry-run too, so previews match a real run
+_stop = False
+_beacon: "_Beacon | None" = None  # set only while the full chain is driving C2 heartbeats
+
+# BSD syslog and Snare require English month and weekday names. strftime("%b")/%a
+# follow LC_TIME, which would make QRadar drop the line. Keep the zero-padded day
+# the 7.6 CE DSMs were verified against.
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_HOST_RE = re.compile(r"^<\d{1,3}>(" + "|".join(_MONTHS) + r") \d{2} \d{2}:\d{2}:\d{2} (\S+)")
+
+
+class _Fail(Exception):
+    """Run error already phrased for stderr. Never a traceback."""
+
+
+class _Closed(Exception):
+    """Stdout was closed while a dry-run was writing events."""
+
+
+def _format_ts(when: dt.datetime) -> str:
+    return f"{_MONTHS[when.month - 1]} {when.day:02d} {when:%H:%M:%S}"
+
+
+def _format_snare_ts(when: dt.datetime) -> str:
+    return f"{_WEEKDAYS[when.weekday()]} {_format_ts(when)} {when:%Y}"
 
 
 def _ts() -> str:
-    return dt.datetime.now().strftime("%b %d %H:%M:%S")
+    return _format_ts(dt.datetime.now())
 
 
 def _snare_ts() -> str:
-    return dt.datetime.now().strftime("%a %b %d %H:%M:%S %Y")
+    return _format_snare_ts(dt.datetime.now())
+
+
+def _status(msg: str) -> None:
+    print(msg, file=sys.stderr, flush=True)
+
+
+def _host_of(line: str) -> str:
+    match = _HOST_RE.match(line)
+    if not match:
+        raise _Fail("internal error: syslog line has no host prefix")
+    return match.group(2)
 
 
 def send(line: str) -> None:
-    global _sock, _lines_total
+    global _lines_total, _stop
+    if "\n" in line or "\r" in line:
+        raise _Fail("internal error: syslog line contains a newline")
+    host = _host_of(line)  # reject a bad line before it is sent
+    try:
+        payload = line.encode("ascii")
+    except UnicodeEncodeError:
+        raise _Fail("internal error: syslog line is not ASCII") from None
     if ARGS.dry_run:
-        print(line)
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except OSError as exc:  # BrokenPipeError on POSIX; EINVAL on Windows
+            _stop = True
+            raise _Closed() from exc
     else:
-        with _lock:
-            if _sock is None:
-                _sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        _sock.sendto(line.encode(), (ARGS.host, ARGS.port))
-    host = line.split()[3]  # "<pri>Mon DD HH:MM:SS host ..."
-    with _lock:
-        _lines_total += 1
-        _lines_by_host[host] = _lines_by_host.get(host, 0) + 1
+        if _sock is None or _dest is None:
+            raise _Fail("internal error: socket is not open")
+        try:
+            _sock.sendto(payload, _dest)
+        except OSError as exc:
+            raise _Fail(f"send failed: {exc}") from None
+    _lines_total += 1
+    _lines_by_host[host] = _lines_by_host.get(host, 0) + 1
 
 
 def _print_summary() -> None:
     """Lines per log source host, to compare with QRadar's per-log-source eventcount."""
-    with _lock:
-        total, by_host = _lines_total, sorted(_lines_by_host.items())
-    per_host = ", ".join(f"{h}={c}" for h, c in by_host) or "-"
-    print(f"lines: {total} total; per host: {per_host}", file=sys.stderr, flush=True)
+    per_host = ", ".join(f"{h}={c}" for h, c in sorted(_lines_by_host.items())) or "none"
+    _status(f"lines: {_lines_total} total; per host: {per_host}")
+
+
+def _sleep_for(delta_ms: int) -> None:
+    """Advance the scenario clock. Sleep only when packets are actually being sent."""
+    global _scenario_ms
+    if delta_ms <= 0 or _stop:
+        return
+    if not ARGS.dry_run:
+        time.sleep((delta_ms / 1000) / ARGS.speed)
+    _scenario_ms += delta_ms
 
 
 def pause(seconds: float) -> None:
-    """Real-time gap between events, divided by --speed."""
-    if not ARGS.dry_run:
-        time.sleep(seconds / ARGS.speed)
+    """Gap between events. While the C2 beacon is running, this also emits heartbeats
+    that fall inside the gap, in scenario order, on this same thread."""
+    if _stop or seconds <= 0:
+        return
+    delta_ms = int(round(seconds * 1000))
+    if _beacon is not None:
+        _beacon.advance_ms(delta_ms)
+    else:
+        _sleep_for(delta_ms)
+
+
+def _clock() -> str:
+    return f"{_scenario_ms / 1000:6.0f}s"
 
 
 # ── formats ──────────────────────────────────────────────────────────────
@@ -224,7 +293,7 @@ def sshd(host: str, msg: str) -> str:
 # ── stages ───────────────────────────────────────────────────────────────
 
 def stage1_recon() -> None:
-    """External nmap -T4 of the perimeter: 120 ports x 4 sweeps (~480 denies in 3 min) against DC01, ASA denies all.
+    """External nmap -T4 of the perimeter: 118 ports x 4 sweeps (472 denies) against DC01, ASA denies all.
 
     CE thresholds: Excessive Firewall Denies from Single Source = 400 denies / 5 min same src;
     Host Port Scan Detected by Remote Host = 60+ distinct dst ports same src / 4 min."""
@@ -259,18 +328,71 @@ def stage2_initial_access() -> None:
                r"rundll32.exe C:\Users\j.chen\AppData\Roaming\Microsoft\Windows\Themes\theme.dll,DllRegisterServer"))
 
 
-def beacon_loop(stop: threading.Event, count: int = 20) -> None:
+def _beacon_up(i: int) -> None:
+    send(asa_built(WS, 52000 + i, C2, 443, 700000 + i))
+
+
+def _beacon_down(i: int) -> None:
+    send(asa_teardown(WS, 52000 + i, C2, 443, 700000 + i, 1380 + (i % 3) * 16))
+    send(pan_traffic(WS, C2, 443, "j.chen", "ssl", 612, 768))
+
+
+def beacon_loop(count: int = 20) -> None:
     """C2 heartbeat WS-FIN-07 -> 185.220.101.4:443 every 60s, tiny regular payloads."""
     for i in range(count):
-        if stop.is_set():
+        if _stop:
             return
-        conn = 700000 + i
-        sport = 52000 + i
-        send(asa_built(WS, sport, C2, 443, conn))
+        _beacon_up(i)
         pause(2)
-        send(asa_teardown(WS, sport, C2, 443, conn, 1380 + (i % 3) * 16))
-        send(pan_traffic(WS, C2, 443, "j.chen", "ssl", 612, 768))
+        if _stop:
+            return
+        _beacon_down(i)
         pause(60)
+
+
+class _Beacon:
+    """Heartbeats scheduled on the scenario clock.
+
+    A side thread made --dry-run emit all 20 beacons at once (and tear lines
+    against stage banners) while a real run killed the thread early. Driving
+    them from pause() emits the same events in both modes, and the summary
+    cannot race ahead of the last send.
+    """
+
+    def __init__(self, count: int = 20) -> None:
+        self.origin = _scenario_ms
+        self.idx = 0
+        plan: list[tuple[int, str, int]] = []
+        offset = 0
+        for i in range(count):
+            plan.append((offset, "up", i))
+            offset += 2000
+            plan.append((offset, "down", i))
+            offset += 60000
+        self.plan = plan
+
+    def start(self) -> None:
+        self._run_until(self.origin)  # first heartbeat is immediate
+
+    def advance_ms(self, delta_ms: int) -> None:
+        self._run_until(_scenario_ms + delta_ms)
+
+    def _run_until(self, target_ms: int) -> None:
+        while self.idx < len(self.plan) and not _stop:
+            at = self.origin + self.plan[self.idx][0]
+            if at > target_ms:
+                break
+            _sleep_for(at - _scenario_ms)
+            if _stop:
+                return
+            _, kind, i = self.plan[self.idx]
+            self.idx += 1
+            if kind == "up":
+                _beacon_up(i)
+            else:
+                _beacon_down(i)
+        if not _stop:
+            _sleep_for(target_ms - _scenario_ms)
 
 
 def stage4_credentials() -> None:
@@ -403,6 +525,17 @@ STAGES = {
     5: stage5_lateral, 6: stage6_persistence, 7: stage7_exfil, 8: stage8_antiforensics,
     9: stage9_incident_b,
 }
+STAGE_LABEL = {
+    1: "recon",
+    2: "initial access",
+    3: "c2 beacon",
+    4: "credentials",
+    5: "lateral",
+    6: "persistence",
+    7: "exfil",
+    8: "anti-forensics",
+    9: "incident b",
+}
 GAPS = {1: 90, 2: 60, 4: 60, 5: 60, 6: 90, 7: 30}  # seconds between stages (real, before --speed)
 
 
@@ -426,49 +559,172 @@ def _port(value: str) -> int:
     return x
 
 
-def main() -> int:
-    global ARGS
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--host", default="127.0.0.1", help="syslog collector IP")
-    ap.add_argument("--port", type=_port, default=514)
+def _host(value: str) -> str:
+    if not value or value.strip() != value:
+        raise argparse.ArgumentTypeError(
+            f"host must be an address or hostname without spaces, got {value!r}"
+        )
+    return value
+
+
+def _parser() -> argparse.ArgumentParser:
+    epilog = "stages (omit --stage to run them in order; 3 also runs after stage 2):\n" + "\n".join(
+        f"  {n}  {STAGE_LABEL[n]}" for n in range(1, 10)
+    )
+    ap = argparse.ArgumentParser(
+        description=__doc__.split("\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=epilog,
+    )
+    ap.add_argument("--host", type=_host, default="127.0.0.1", help="collector address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=_port, default=514, help="UDP port 1-65535 (default: 514)")
     ap.add_argument("--stage", type=int, choices=sorted({*STAGES, 3}),
-                    help="run one stage only (3 = the C2 beacon on its own); omit for the full chain")
-    ap.add_argument("--speed", type=_positive_float, default=1.0, help="divide every pause by this (> 0)")
-    ap.add_argument("--dry-run", action="store_true")
-    ARGS = ap.parse_args()
-    random.seed(7)
-    stop = threading.Event()
+                    help="run one stage; omit for the full chain")
+    ap.add_argument("--speed", type=_positive_float, default=1.0, help="divide every pause by SPEED (default: 1)")
+    ap.add_argument("--dry-run", action="store_true", help="write events to stdout and send nothing")
+    return ap
+
+
+def _reset() -> None:
+    global _sock, _dest, _counter, _lines_total, _lines_by_host, _scenario_ms, _stop, _beacon
+    if _sock is not None:
+        _sock.close()
+        _sock = None
+    _dest = None
+    _counter = itertools.count(10001)
+    _lines_total = 0
+    _lines_by_host = {}
+    _scenario_ms = 0
+    _stop = False
+    _beacon = None
+
+
+def _typed_endpoint() -> str:
+    host, port = ARGS.host, ARGS.port
+    literal = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if ":" in literal:
+        return f"[{literal}]:{port}/udp"
+    return f"{host}:{port}/udp"
+
+
+def _open_destination() -> None:
+    """Resolve and open the UDP socket before any event is generated."""
+    global _sock, _dest
+    host = ARGS.host
+    literal = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    family = socket.AF_UNSPEC
     try:
-        _run(stop)
-    except KeyboardInterrupt:
-        stop.set()
-        print("interrupted", file=sys.stderr)
-        return 130
+        parsed: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(literal)
+    except ValueError:
+        parsed = None
+    else:
+        family = socket.AF_INET6 if isinstance(parsed, ipaddress.IPv6Address) else socket.AF_INET
+    try:
+        infos = socket.getaddrinfo(literal, ARGS.port, family, socket.SOCK_DGRAM)
+    except socket.gaierror as exc:
+        raise _Fail(f"cannot resolve {host}:{ARGS.port}: {exc}") from None
+    if parsed is None:
+        v4 = [info for info in infos if info[0] == socket.AF_INET]
+        if v4:
+            infos = v4
+    if not infos:
+        raise _Fail(f"cannot resolve {host}:{ARGS.port}")
+    fam, socktype, proto, _, sockaddr = infos[0]
+    _sock = socket.socket(fam, socktype, proto)
+    _dest = sockaddr
+
+
+def _announce() -> None:
+    if ARGS.dry_run:
+        _status(f"dry-run: stdout only, not sending to {_typed_endpoint()}")
+        return
+    if _dest is None:
+        raise _Fail("internal error: destination is not resolved")
+    ip, port = _dest[0], _dest[1]
+    shown = f"[{ip}]:{port}/udp" if ":" in ip else f"{ip}:{port}/udp"
+    _status(f"sending {shown}")
+
+
+def _silence_stdout() -> None:
+    """Point fd 1 at /dev/null so a closed pipe does not raise again at shutdown."""
+    try:
+        fd = sys.stdout.fileno()
+    except (AttributeError, ValueError, OSError):
+        fd = 1
+    try:
+        null_fd = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    try:
+        os.dup2(null_fd, fd)
+    except OSError:
+        pass
     finally:
-        _print_summary()
-    return 0
+        os.close(null_fd)
 
 
-def _run(stop: threading.Event) -> None:
+def _run() -> None:
+    global _beacon
     if ARGS.stage == 3:
-        print(f"stage 3: {beacon_loop.__doc__}")
-        beacon_loop(stop)
-        return
-    if ARGS.stage:
-        print(f"stage {ARGS.stage}: {STAGES[ARGS.stage].__doc__}")
+        _status(f"[{_clock()}] stage 3: {STAGE_LABEL[3]}")
+        beacon_loop()
+    elif ARGS.stage:
+        _status(f"[{_clock()}] stage {ARGS.stage}: {STAGE_LABEL[ARGS.stage]}")
         STAGES[ARGS.stage]()
-        return
+    else:
+        for n, fn in STAGES.items():
+            if _stop:
+                return
+            _status(f"[{_clock()}] stage {n}: {STAGE_LABEL[n]}")
+            fn()
+            if _stop:
+                return
+            if n == 2:  # stage 3 starts after initial access and runs under later stages
+                _status(f"[{_clock()}] stage 3: {STAGE_LABEL[3]}")
+                _beacon = _Beacon()
+                _beacon.start()
+                if _stop:
+                    return
+            pause(GAPS.get(n, 0))
+    if not _stop:
+        _status(f"[{_clock()}] done")
 
-    t0 = time.time()
-    for n, fn in STAGES.items():
-        print(f"[{time.time() - t0:6.0f}s] stage {n}: {fn.__doc__}", flush=True)
-        fn()
-        if n == 2:  # stage 3: beacon starts after initial access and runs under everything else
-            print(f"[{time.time() - t0:6.0f}s] stage 3: {beacon_loop.__doc__}", flush=True)
-            threading.Thread(target=beacon_loop, args=(stop,), daemon=True).start()
-        pause(GAPS.get(n, 0))
-    stop.set()
-    print(f"[{time.time() - t0:6.0f}s] done", flush=True)
+
+def main(argv: list[str] | None = None) -> int:
+    global ARGS, _stop, _sock
+    _reset()
+    ARGS = _parser().parse_args(argv)
+    random.seed(7)
+    code = 0
+    try:
+        if not ARGS.dry_run:
+            _open_destination()
+        _announce()
+        _run()
+    except KeyboardInterrupt:
+        _stop = True
+        _status("interrupted")
+        code = 130
+    except _Closed:
+        _stop = True
+        _silence_stdout()
+        _status("stopped: stdout closed")
+        code = 0
+    except _Fail as exc:
+        _stop = True
+        _status(str(exc))
+        code = 1
+    finally:
+        try:
+            sys.stdout.flush()
+        except OSError:
+            _silence_stdout()
+        _print_summary()
+        sock = _sock
+        _sock = None
+        if sock is not None:
+            sock.close()
+    return code
 
 
 if __name__ == "__main__":
