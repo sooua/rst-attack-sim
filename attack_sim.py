@@ -119,7 +119,7 @@ def send(line: str) -> None:
         try:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
-        except BrokenPipeError as exc:
+        except OSError as exc:  # BrokenPipeError on POSIX; EINVAL on Windows
             _stop = True
             raise _Closed() from exc
     else:
@@ -717,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         try:
             sys.stdout.flush()
-        except BrokenPipeError:
+        except OSError:
             _silence_stdout()
         _print_summary()
         sock = _sock

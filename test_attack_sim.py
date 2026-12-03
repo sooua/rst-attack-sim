@@ -236,6 +236,7 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(normalize(received), normalize(preview.stdout))
                 self.assertRegex(stderr, r"sending 127\.0\.0\.1:\d+/udp")
 
+    @unittest.skipIf(os.name == "nt", "os.kill(SIGINT) terminates the process on Windows")
     def test_interrupt_stops_before_the_stage_finishes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             err_path = Path(tmp) / "err"
@@ -288,6 +289,7 @@ class CliTests(unittest.TestCase):
         total, _ = parse_summary(stderr)
         self.assertLess(total, 472)
 
+    @unittest.skipIf(os.name == "nt", "Windows has no POSIX locale names such as C.UTF-8")
     def test_timestamps_stay_english_under_available_locales(self) -> None:
         when = dt.datetime(2026, 11, 6, 1, 2, 3)
         previous = locale.setlocale(locale.LC_TIME)
