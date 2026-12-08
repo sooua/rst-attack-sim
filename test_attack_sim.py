@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import attack_sim
@@ -116,6 +117,8 @@ class CliTests(unittest.TestCase):
         proc = run(["--help"])
         self.assertEqual(proc.returncode, 0)
         self.assertIn("write events to stdout and send nothing", proc.stdout)
+        self.assertIn("required unless --dry-run", proc.stdout)
+        self.assertNotIn("default: 127.0.0.1", proc.stdout)
         self.assertIn("UDP port 1-65535", proc.stdout)
         for label in ("1  recon", "3  c2 beacon", "4  credentials", "9  incident b"):
             self.assertIn(label, proc.stdout)
@@ -150,6 +153,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(sum(hosts.values()), 1098)
         self.assertIn(FULL_SUMMARY, first.stderr)
         self.assertIn(FULL_BANNERS, first.stderr)
+        self.assertIn("dry-run: stdout only, nothing sent", first.stderr)
+        self.assertNotIn("127.0.0.1", first.stderr)
         self.assertNotIn("password spray", first.stderr)
         self.assertNotIn("CE thresholds", first.stderr)
         # Heartbeats that would fall after the chain ends are not previewed.
@@ -172,6 +177,61 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(socket.timeout):
             sock.recvfrom(100)
         sock.close()
+
+    def test_real_send_requires_a_host(self) -> None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.settimeout(0.3)
+        proc = run(["--port", str(port), "--stage", "8", "--speed", "1000"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("pass --host", proc.stderr)
+        self.assertIn("usage:", proc.stderr)
+        self.assertNotIn("lines:", proc.stderr)
+        self.assertNotIn("sending ", proc.stderr)
+        with self.assertRaises(socket.timeout):
+            sock.recvfrom(100)
+        sock.close()
+
+    def test_stage3_timestamps_follow_the_scenario_clock(self) -> None:
+        proc = run(["--dry-run", "--stage", "3"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        year = dt.datetime.now().year
+        stamps: list[dt.datetime] = []
+        for line in proc.stdout.splitlines():
+            match = re.match(r"^<\d+>([A-Z][a-z]{2} \d{2} \d{2}:\d{2}:\d{2}) ", line)
+            self.assertIsNotNone(match, line)
+            assert match is not None
+            stamp = dt.datetime.strptime(f"{year} {match.group(1)}", "%Y %b %d %H:%M:%S")
+            if stamps and stamp < stamps[-1]:
+                stamp = stamp.replace(year=stamp.year + 1)
+            stamps.append(stamp)
+        self.assertEqual(stamps[1] - stamps[0], dt.timedelta(seconds=2))
+        self.assertEqual(stamps[2], stamps[1])
+        self.assertEqual(stamps[3] - stamps[0], dt.timedelta(seconds=62))
+        self.assertEqual(stamps[-1] - stamps[0], dt.timedelta(seconds=19 * 62 + 2))
+
+    def test_live_run_prints_progress_while_waiting(self) -> None:
+        code, stderr, packets = _udp_run(["--stage", "6"])
+        self.assertEqual(code, 0, stderr)
+        self.assertRegex(stderr, r"\[\s+30s\] \d+ lines")
+        self.assertEqual(len(packets), 9)
+        self.assertIn("lines: 9 total", stderr)
+
+    def test_long_gap_reports_progress_before_it_ends(self) -> None:
+        events: list[str] = []
+        args = attack_sim._parser().parse_args(["--host", "127.0.0.1"])
+        attack_sim._reset()
+        try:
+            with mock.patch.object(attack_sim, "ARGS", args, create=True),                     mock.patch.object(attack_sim.time, "sleep", lambda s: events.append(f"sleep {s:g}")),                     mock.patch.object(attack_sim, "_status", events.append):
+                attack_sim._sleep_for(90_000)
+        finally:
+            attack_sim._reset()
+        self.assertEqual(events, [
+            "sleep 30", "[    30s] 0 lines",
+            "sleep 30", "[    60s] 0 lines",
+            "sleep 30", "[    90s] 0 lines",
+        ])
 
     def test_empty_host_is_rejected_before_send(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

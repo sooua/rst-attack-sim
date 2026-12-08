@@ -5,6 +5,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- A real send requires `--host`. Omitting it used to deliver the run to
+  `127.0.0.1:514`. `--dry-run` still works with no host.
+- Log timestamps follow the scenario clock from the start of the run. Heartbeats
+  stay 60 seconds apart at any `--speed`, and a dry-run keeps those gaps.
+- A live run prints the running line count every 30 scenario seconds.
+
 ## [0.1.2] - 2026-12-03
 
 ### Fixed

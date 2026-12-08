@@ -4,4 +4,6 @@ __pycache__/
 .venv/
 *.log
 .serena/
-docs/
+docs/*
+!docs/agent-handoffs/
+!docs/agent-handoffs/**

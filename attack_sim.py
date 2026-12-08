@@ -1,7 +1,7 @@
 """Multi-stage intrusion simulator for a lab QRadar (syslog 514/udp). Authorized lab use only.
 
     python attack_sim.py --host 10.0.0.5                 # whole chain, ~22 min
-    python attack_sim.py --stage 4 --speed 4             # one stage, 4x faster
+    python attack_sim.py --host 10.0.0.5 --stage 4 --speed 4
     python attack_sim.py --dry-run                        # events on stdout, send nothing
 
 Every line uses a QRadar-native DSM format verified to parse on 7.6 CE (2026-09-19):
@@ -60,6 +60,8 @@ _counter = itertools.count(10001)
 _lines_total = 0
 _lines_by_host: dict[str, int] = {}
 _scenario_ms = 0  # scenario clock; advances in dry-run too, so previews match a real run
+_t0: dt.datetime | None = None  # wall time of scenario t=0; log stamps are _t0 + scenario
+_reported_mark = 0  # last 30s progress tick already printed
 _stop = False
 _beacon: "_Beacon | None" = None  # set only while the full chain is driving C2 heartbeats
 
@@ -87,12 +89,22 @@ def _format_snare_ts(when: dt.datetime) -> str:
     return f"{_WEEKDAYS[when.weekday()]} {_format_ts(when)} {when:%Y}"
 
 
+def _event_time() -> dt.datetime:
+    """Wall time at the start of the run, plus the scenario offset.
+
+    A faster --speed and a dry-run then keep the same gaps a speed-1 send has,
+    so a preview can be replayed and a heartbeat still reads as 60 seconds.
+    """
+    base = _t0 if _t0 is not None else dt.datetime.now()
+    return base + dt.timedelta(milliseconds=_scenario_ms)
+
+
 def _ts() -> str:
-    return _format_ts(dt.datetime.now())
+    return _format_ts(_event_time())
 
 
 def _snare_ts() -> str:
-    return _format_snare_ts(dt.datetime.now())
+    return _format_snare_ts(_event_time())
 
 
 def _status(msg: str) -> None:
@@ -139,14 +151,30 @@ def _print_summary() -> None:
     _status(f"lines: {_lines_total} total; per host: {per_host}")
 
 
+def _note_progress() -> None:
+    """One stderr line each 30 scenario seconds, during a live send only."""
+    global _reported_mark
+    if ARGS.dry_run or _stop:
+        return
+    mark = _scenario_ms // 30_000
+    while _reported_mark < mark:
+        _reported_mark += 1
+        _status(f"[{_reported_mark * 30:6.0f}s] {_lines_total} lines")
+
+
 def _sleep_for(delta_ms: int) -> None:
     """Advance the scenario clock. Sleep only when packets are actually being sent."""
     global _scenario_ms
     if delta_ms <= 0 or _stop:
         return
-    if not ARGS.dry_run:
-        time.sleep((delta_ms / 1000) / ARGS.speed)
-    _scenario_ms += delta_ms
+    target_ms = _scenario_ms + delta_ms
+    while _scenario_ms < target_ms:
+        # Stop at each 30s mark so a long gap still prints progress while it waits.
+        step = min(target_ms, (_scenario_ms // 30_000 + 1) * 30_000) - _scenario_ms
+        if not ARGS.dry_run:
+            time.sleep((step / 1000) / ARGS.speed)
+        _scenario_ms += step
+        _note_progress()
 
 
 def pause(seconds: float) -> None:
@@ -186,7 +214,8 @@ def asa_teardown(inside_ip: str, inside_port: int, outside_ip: str, outside_port
 
 
 def pan_traffic(src: str, dst: str, dport: int, user: str, app: str, sent: int, recv: int) -> str:
-    now = dt.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+    when = _event_time()
+    now = f"{when:%Y/%m/%d %H:%M:%S}"
     n = next(_counter)
     return (f"<14>{_ts()} fw-pan 1,{now},001901000123,TRAFFIC,end,2049,{now},{src},{dst},{FW_PUBLIC},{dst},"
             f"allow-out,corp\\{user},,{app},vsys1,trust,untrust,ethernet1/2,ethernet1/1,default,{now},"
@@ -576,7 +605,7 @@ def _parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=epilog,
     )
-    ap.add_argument("--host", type=_host, default="127.0.0.1", help="collector address (default: 127.0.0.1)")
+    ap.add_argument("--host", type=_host, help="collector address; required unless --dry-run")
     ap.add_argument("--port", type=_port, default=514, help="UDP port 1-65535 (default: 514)")
     ap.add_argument("--stage", type=int, choices=sorted({*STAGES, 3}),
                     help="run one stage; omit for the full chain")
@@ -586,7 +615,8 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _reset() -> None:
-    global _sock, _dest, _counter, _lines_total, _lines_by_host, _scenario_ms, _stop, _beacon
+    global _sock, _dest, _counter, _lines_total, _lines_by_host
+    global _scenario_ms, _t0, _reported_mark, _stop, _beacon
     if _sock is not None:
         _sock.close()
         _sock = None
@@ -595,6 +625,8 @@ def _reset() -> None:
     _lines_total = 0
     _lines_by_host = {}
     _scenario_ms = 0
+    _t0 = None
+    _reported_mark = 0
     _stop = False
     _beacon = None
 
@@ -636,7 +668,10 @@ def _open_destination() -> None:
 
 def _announce() -> None:
     if ARGS.dry_run:
-        _status(f"dry-run: stdout only, not sending to {_typed_endpoint()}")
+        if ARGS.host:
+            _status(f"dry-run: stdout only, not sending to {_typed_endpoint()}")
+        else:
+            _status("dry-run: stdout only, nothing sent")
         return
     if _dest is None:
         raise _Fail("internal error: destination is not resolved")
@@ -691,10 +726,14 @@ def _run() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    global ARGS, _stop, _sock
+    global ARGS, _stop, _sock, _t0
     _reset()
-    ARGS = _parser().parse_args(argv)
+    ap = _parser()
+    ARGS = ap.parse_args(argv)
+    if not ARGS.dry_run and not ARGS.host:
+        ap.error("pass --host COLLECTOR, or use --dry-run")
     random.seed(7)
+    _t0 = dt.datetime.now().replace(microsecond=0)
     code = 0
     try:
         if not ARGS.dry_run:

@@ -31,14 +31,14 @@ see [Roadmap](#roadmap).
 ```bash
 python attack_sim.py --host 10.0.0.5              # whole chain into 10.0.0.5:514, ~22 min real time
 python attack_sim.py --host 10.0.0.5 --speed 8    # same chain, 8x faster
-python attack_sim.py --stage 1                    # just the perimeter scan
-python attack_sim.py --stage 9 --speed 5          # the second, independent incident
+python attack_sim.py --host 10.0.0.5 --stage 1    # just the perimeter scan
+python attack_sim.py --host 10.0.0.5 --stage 9 --speed 5
 python attack_sim.py --dry-run                    # events on stdout, send nothing
 ```
 
 | flag | meaning |
 |---|---|
-| `--host` | syslog collector IP (default `127.0.0.1`) |
+| `--host` | syslog collector. Required for a real send |
 | `--port` | UDP port (default `514`) |
 | `--stage N` | run one stage only (see table); omit for the full chain |
 | `--speed X` | divide every inter-event pause by X |
@@ -47,8 +47,10 @@ python attack_sim.py --dry-run                    # events on stdout, send nothi
 Every run ends with a per-log-source line count on stderr; compare it against
 QRadar's `eventcount` for each source. The count is the number of events
 actually sent (or written, in `--dry-run`), including only the C2 heartbeats
-that fall inside the chain. Ctrl+C stops the run, prints that count, and exits
-130.
+that fall inside the chain. Log timestamps follow that same scenario clock, so
+a faster `--speed` still leaves 60 seconds between heartbeats. A live run
+prints the running line count every 30 scenario seconds. Ctrl+C stops the run,
+prints the final count, and exits 130.
 
 ## The scenario
 
